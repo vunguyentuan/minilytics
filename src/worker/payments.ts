@@ -1,6 +1,6 @@
 import type { Context } from 'hono';
 import { getSite, type AppEnv, type Site } from './env';
-import { verifyStandardWebhook } from './lib/crypto';
+import { verifyCreemSignature } from './lib/crypto';
 
 export function currencyDecimals(currency: string): number {
   try {
@@ -23,6 +23,7 @@ interface PaymentInput {
   email?: string | null;
   name?: string | null;
   renewal?: boolean;
+  subscriptionId?: string | null;
 }
 
 /**
@@ -76,8 +77,8 @@ export async function recordPayment(db: D1Database, site: Site, p: PaymentInput)
   const stmts = [
     db
       .prepare(
-        `INSERT OR IGNORE INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, renewal)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR IGNORE INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, renewal, subscription_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         p.id,
@@ -93,6 +94,7 @@ export async function recordPayment(db: D1Database, site: Site, p: PaymentInput)
         p.email ?? null,
         p.name ?? null,
         renewal ? 1 : 0,
+        p.subscriptionId ?? null,
       ),
   ];
   // A payment tells us who an anonymous visitor really is.
@@ -116,74 +118,214 @@ function pickMeta(meta: Record<string, unknown> | undefined, keys: string[]): st
   return null;
 }
 
-/** Dodo Payments webhook: POST /api/webhooks/dodo/:siteId */
-export async function handleDodoWebhook(c: Context<AppEnv>) {
-  const site = await getSite(c.env.DB, c.req.param('siteId')!);
-  if (!site) return c.json({ error: 'unknown site' }, 404);
-  if (!site.dodo_webhook_secret) return c.json({ error: 'webhook secret not configured for this site' }, 400);
+type Obj = Record<string, any>;
 
-  const body = await c.req.text();
-  const ok = await verifyStandardWebhook(
-    site.dodo_webhook_secret,
-    {
-      id: c.req.header('webhook-id') ?? null,
-      timestamp: c.req.header('webhook-timestamp') ?? null,
-      signature: c.req.header('webhook-signature') ?? null,
-    },
-    body,
-  );
-  if (!ok) return c.json({ error: 'invalid signature' }, 401);
+const obj = (v: unknown): Obj | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : null);
 
-  const event = JSON.parse(body) as { type: string; timestamp?: string; data: Record<string, any> };
-  const data = event.data ?? {};
-  const customer = (data.customer ?? {}) as Record<string, unknown>;
-  const meta = { ...(customer.metadata as object), ...(data.metadata as object) } as Record<string, unknown>;
-  const ts = Date.parse(data.created_at ?? event.timestamp ?? '') || Date.now();
+/** Creem names related objects either by id or as the nested object itself. */
+const idOf = (v: unknown): string | null => str(v) ?? str(obj(v)?.id);
 
-  if (event.type === 'payment.succeeded') {
-    let amount = Number(data.total_amount) || 0;
-    let currency = String(data.currency ?? site.currency);
-    if (currency.toUpperCase() !== site.currency && str(data.settlement_currency)?.toUpperCase() === site.currency) {
-      amount = Number(data.settlement_amount) || amount;
-      currency = data.settlement_currency;
+/** Creem timestamps are millisecond epochs on webhooks and ISO strings on some objects. */
+function creemTime(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v)) return v > 1e11 ? v : v * 1000;
+  if (typeof v === 'string' && v) {
+    const t = Date.parse(v);
+    return Number.isNaN(t) ? null : t;
+  }
+  return null;
+}
+
+/** What a sale was worth after discounts and before tax, in minor units. */
+function netAmount(o: Obj | null): number | null {
+  if (!o) return null;
+  const sub = Number(o.sub_total);
+  if (sub > 0) return sub;
+  let amount = Number(o.amount_paid) || Number(o.amount);
+  if (!Number.isFinite(amount) || !amount) return null;
+  const tax = Number(o.tax_amount);
+  if (tax > 0 && tax < amount) amount -= tax;
+  return amount;
+}
+
+export type CreemEvent =
+  | {
+      kind: 'payment';
+      id: string;
+      ts: number;
+      amount: number;
+      currency: string | null;
+      subscriptionId: string | null;
+      visitorId: string | null;
+      sessionId: string | null;
+      customerId: string | null;
+      email: string | null;
+      name: string | null;
     }
-    await recordPayment(c.env.DB, site, {
-      id: String(data.payment_id),
-      provider: 'dodo',
+  | { kind: 'refund'; id: string; ts: number; amount: number | null; currency: string | null; refersTo: string[] }
+  | null;
+
+/**
+ * Turn a Creem webhook into the payment or refund it records. Revenue events are checkout.completed,
+ * subscription.paid, refund.created and dispute.created; anything else returns null.
+ */
+export function parseCreemEvent(event: Obj, now = Date.now()): CreemEvent {
+  const type = str(event.eventType) ?? str(event.type);
+  const o = obj(event.object) ?? obj(event.data) ?? {};
+  const eventTs = creemTime(event.created_at) ?? now;
+
+  if (type === 'checkout.completed' || type === 'subscription.paid') {
+    const order = obj(o.order);
+    const sub = type === 'subscription.paid' ? o : obj(o.subscription);
+    const lastTxn = type === 'subscription.paid' ? obj(o.last_transaction) : null;
+    const product = obj(o.product) ?? obj(order?.product);
+    const customer = obj(o.customer) ?? obj(order?.customer);
+    const meta: Obj = { ...obj(customer?.metadata), ...obj(sub?.metadata), ...obj(order?.metadata), ...obj(o.metadata) };
+
+    let id: string | null;
+    let ts: number;
+    let amount: number | null;
+    let currency: string | null;
+    if (type === 'checkout.completed') {
+      id = idOf(order?.transaction) ?? idOf(o.transaction) ?? str(order?.id) ?? str(o.id);
+      ts = creemTime(order?.created_at) ?? eventTs;
+      amount = netAmount(order) ?? netAmount(o);
+      currency = str(order?.currency) ?? str(o.currency) ?? str(product?.currency);
+    } else {
+      // A subscription names its latest transaction; the amount is on it when Creem includes it,
+      // otherwise the product's price stands in.
+      const txnId = str(o.last_transaction_id) ?? idOf(o.last_transaction);
+      ts = creemTime(o.last_transaction_date) ?? creemTime(lastTxn?.created_at) ?? eventTs;
+      id = txnId ?? (str(o.id) ? `${o.id}:${ts}` : null);
+      amount = netAmount(lastTxn) ?? (Number(product?.price) || null);
+      currency = str(lastTxn?.currency) ?? str(product?.currency) ?? str(o.currency);
+    }
+    if (!id || amount == null) return null;
+    return {
+      kind: 'payment',
+      id,
       ts,
       amount,
-      kind: 'payment',
       currency,
-      visitorId: pickMeta(meta, ['ml_visitor_id', 'visitor_id', 'minilytics_visitor_id']),
-      sessionId: pickMeta(meta, ['ml_session_id', 'session_id', 'minilytics_session_id']),
-      customerId: str(customer.customer_id) ?? str(data.customer_id),
-      email: str(customer.email)?.toLowerCase() ?? null,
-      name: str(customer.name),
-    });
-  } else if (event.type === 'refund.succeeded') {
-    const original = await c.env.DB.prepare('SELECT * FROM payments WHERE id = ? AND site_id = ?')
-      .bind(String(data.payment_id), site.id)
-      .first<{ visitor_id: string | null; session_id: string | null; currency: string; amount: number }>();
-    const amount = Number(data.amount) || original?.amount || 0;
-    await c.env.DB.prepare(
-      `INSERT OR IGNORE INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name)
-       VALUES (?, ?, 'dodo', ?, ?, 'refund', ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
-        String(data.refund_id ?? `refund_${data.payment_id}`),
-        site.id,
-        ts,
-        -Math.abs(amount),
-        String(data.currency ?? original?.currency ?? site.currency).toUpperCase(),
-        original?.visitor_id ?? null,
-        original?.session_id ?? null,
-        str(customer.customer_id),
-        str(customer.email)?.toLowerCase() ?? null,
-        str(customer.name),
-      )
-      .run();
+      subscriptionId: type === 'subscription.paid' ? str(o.id) : idOf(o.subscription) ?? idOf(order?.subscription),
+      visitorId: pickMeta(meta, ['ml_visitor_id', 'visitor_id', 'glance_vid']),
+      sessionId: pickMeta(meta, ['ml_session_id', 'session_id']),
+      customerId: idOf(o.customer) ?? idOf(order?.customer),
+      email: str(customer?.email)?.toLowerCase() ?? null,
+      name: str(customer?.name),
+    };
   }
-  // Every other event type is acknowledged so Dodo doesn't retry it.
+
+  if (type === 'refund.created' || type === 'dispute.created') {
+    const id = str(o.id);
+    if (!id) return null;
+    const amount = Number(o.refund_amount ?? o.amount);
+    const refersTo = [idOf(o.transaction), idOf(obj(o.order)?.transaction), idOf(o.order)].filter((v): v is string => !!v);
+    return {
+      kind: 'refund',
+      id,
+      ts: creemTime(o.created_at) ?? eventTs,
+      amount: Number.isFinite(amount) && amount > 0 ? amount : null,
+      currency: str(o.refund_currency) ?? str(o.currency),
+      refersTo,
+    };
+  }
+  return null;
+}
+
+/** How close a subscription.paid must be to an existing payment of the same subscription to be that payment. */
+const FIRST_PAYMENT_WINDOW_MS = 60 * 60_000;
+
+/** Creem webhook: POST /api/webhooks/creem/:siteId (and Glance's old /api/v1/creem/webhook/:siteId) */
+export async function handleCreemWebhook(c: Context<AppEnv>) {
+  const site = await getSite(c.env.DB, c.req.param('siteId')!);
+  if (!site) return c.json({ error: 'unknown site' }, 404);
+  if (!site.creem_webhook_secret) return c.json({ error: 'webhook secret not configured for this site' }, 400);
+
+  const body = await c.req.text();
+  if (!(await verifyCreemSignature(site.creem_webhook_secret, c.req.header('creem-signature') ?? null, body))) {
+    return c.json({ error: 'invalid signature' }, 401);
+  }
+  let event: Obj;
+  try {
+    event = JSON.parse(body);
+  } catch {
+    return c.json({ error: 'body is not JSON' }, 400);
+  }
+  const parsed = parseCreemEvent(event);
+  const db = c.env.DB;
+
+  if (parsed?.kind === 'payment') {
+    let renewal = false;
+    if (parsed.subscriptionId) {
+      const near = await db
+        .prepare(
+          `SELECT
+             COUNT(CASE WHEN ts BETWEEN ? AND ? THEN 1 END) AS same,
+             COUNT(CASE WHEN ts < ? THEN 1 END) AS earlier
+           FROM payments WHERE site_id = ? AND subscription_id = ? AND kind = 'payment' AND id != ?`,
+        )
+        .bind(
+          parsed.ts - FIRST_PAYMENT_WINDOW_MS,
+          parsed.ts + FIRST_PAYMENT_WINDOW_MS,
+          parsed.ts - FIRST_PAYMENT_WINDOW_MS,
+          site.id,
+          parsed.subscriptionId,
+          parsed.id,
+        )
+        .first<{ same: number; earlier: number }>();
+      // A subscription's first payment is announced by both checkout.completed and subscription.paid, in either
+      // order and not always under the same id; renewals are a billing period apart, so a payment this close is it.
+      if ((near?.same ?? 0) > 0) return c.json({ ok: true, duplicate: true });
+      renewal = (near?.earlier ?? 0) > 0;
+    }
+    await recordPayment(db, site, {
+      id: parsed.id,
+      provider: 'creem',
+      ts: parsed.ts,
+      amount: parsed.amount,
+      kind: 'payment',
+      currency: parsed.currency ?? site.currency,
+      visitorId: parsed.visitorId,
+      sessionId: parsed.sessionId,
+      customerId: parsed.customerId,
+      email: parsed.email,
+      name: parsed.name,
+      renewal,
+      subscriptionId: parsed.subscriptionId,
+    });
+  } else if (parsed?.kind === 'refund') {
+    const ids = parsed.refersTo.length ? parsed.refersTo : [''];
+    const original = await db
+      .prepare(
+        `SELECT * FROM payments WHERE site_id = ? AND kind = 'payment' AND id IN (${ids.map(() => '?').join(', ')})
+         ORDER BY ts ASC LIMIT 1`,
+      )
+      .bind(site.id, ...ids)
+      .first<{ visitor_id: string | null; session_id: string | null; currency: string; amount: number; customer_id: string | null; email: string | null; name: string | null; subscription_id: string | null }>();
+    const amount = parsed.amount ?? original?.amount ?? 0;
+    if (amount) {
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name, subscription_id)
+           VALUES (?, ?, 'creem', ?, ?, 'refund', ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          parsed.id,
+          site.id,
+          parsed.ts,
+          -Math.abs(amount),
+          (parsed.currency ?? original?.currency ?? site.currency).toUpperCase(),
+          original?.visitor_id ?? null,
+          original?.session_id ?? null,
+          original?.customer_id ?? null,
+          original?.email ?? null,
+          original?.name ?? null,
+          original?.subscription_id ?? null,
+        )
+        .run();
+    }
+  }
+  // Every other event type is acknowledged so Creem doesn't retry it.
   return c.json({ ok: true });
 }
 

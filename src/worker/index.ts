@@ -4,7 +4,8 @@ import { cors } from 'hono/cors';
 import { handleEvent } from './collect';
 import { forgetSite, type AppEnv, type Site } from './env';
 import { passwordsMatch, randomId, signToken, verifyToken } from './lib/crypto';
-import { handleDodoWebhook, handleGoalApi, handlePaymentApi } from './payments';
+import { handleGlanceCollect } from './glance';
+import { handleCreemWebhook, handleGoalApi, handlePaymentApi } from './payments';
 import { breakdown, customers, funnel, makeCtx, overview, visitorProfile, visitors, type FunnelStep } from './stats';
 
 const app = new Hono<AppEnv>();
@@ -13,19 +14,41 @@ const AUTH_DAYS = 30;
 const MAX_FAILURES = 10;
 const LOCKOUT_MS = 15 * 60_000;
 
+// The dashboard API takes the login cookie, which browsers also attach to requests from sibling subdomains
+// (www.example.com is "same site" as a.example.com). Refuse writes that a browser says came from another origin.
+const sameOriginWrites = async (c: Context<AppEnv>, next: Next) => {
+  const origin = c.req.header('origin');
+  if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && origin && origin !== new URL(c.req.url).origin) {
+    return c.json({ error: 'cross-origin request refused' }, 403);
+  }
+  await next();
+};
+app.use('/api/auth/*', sameOriginWrites);
+app.use('/api/sites', sameOriginWrites);
+app.use('/api/sites/*', sameOriginWrites);
+
 // ---------- public: tracking, webhooks, server-side API
 
 app.use('/api/event', cors({ origin: '*', allowMethods: ['POST', 'OPTIONS'], maxAge: 86400 }));
 app.post('/api/event', handleEvent);
-app.post('/api/webhooks/dodo/:siteId', handleDodoWebhook);
+app.post('/api/webhooks/creem/:siteId', handleCreemWebhook);
+
+// Glance compatibility: sites still running the Glance snippet (/glance.js) post here, and Creem webhooks
+// registered against Glance keep their URL.
+app.use('/api/v1/collect', cors({ origin: '*', allowMethods: ['POST', 'OPTIONS'], maxAge: 86400 }));
+app.post('/api/v1/collect', handleGlanceCollect);
+app.post('/api/v1/creem/webhook/:siteId', handleCreemWebhook);
 app.post('/api/v1/payments', handlePaymentApi);
 app.post('/api/v1/goals', handleGoalApi);
 
 // ---------- login
 
+/** Signing with the password as well as the secret means changing ADMIN_PASSWORD signs everyone out. */
+const cookieKey = (c: Context<AppEnv>) => `${c.env.SESSION_SECRET}\u0000${c.env.ADMIN_PASSWORD}`;
+
 async function isLoggedIn(c: Context<AppEnv>) {
-  if (!c.env.SESSION_SECRET) return false;
-  const value = await verifyToken(c.env.SESSION_SECRET, getCookie(c, AUTH_COOKIE));
+  if (!c.env.SESSION_SECRET || !c.env.ADMIN_PASSWORD) return false;
+  const value = await verifyToken(cookieKey(c), getCookie(c, AUTH_COOKIE));
   return !!value && Number(value.split('.')[1]) > Date.now();
 }
 
@@ -43,7 +66,7 @@ app.post('/api/auth/login', async (c) => {
     return c.json({ error: 'Too many wrong attempts. Try again in 15 minutes.' }, 429);
   }
   const { password } = await c.req.json<{ password?: string }>().catch(() => ({ password: undefined }));
-  if (!password || !passwordsMatch(password, c.env.ADMIN_PASSWORD)) {
+  if (!password || !(await passwordsMatch(password, c.env.ADMIN_PASSWORD))) {
     await c.env.DB.batch([
       c.env.DB.prepare('INSERT INTO login_failures (ip, ts) VALUES (?, ?)').bind(ip, now),
       c.env.DB.prepare('DELETE FROM login_failures WHERE ts < ?').bind(now - LOCKOUT_MS),
@@ -53,7 +76,7 @@ app.post('/api/auth/login', async (c) => {
   }
   await c.env.DB.prepare('DELETE FROM login_failures WHERE ip = ?').bind(ip).run();
   const expires = Date.now() + AUTH_DAYS * 86_400_000;
-  setCookie(c, AUTH_COOKIE, await signToken(c.env.SESSION_SECRET, `admin.${expires}`), {
+  setCookie(c, AUTH_COOKIE, await signToken(cookieKey(c), `admin.${expires}`), {
     httpOnly: true,
     secure: new URL(c.req.url).protocol === 'https:',
     sameSite: 'Lax',
@@ -106,7 +129,7 @@ function validTimezone(tz: string) {
   }
 }
 
-const publicSite = (s: Site) => ({ ...s, dodo_webhook_secret: s.dodo_webhook_secret ? '••••••••' : null });
+const publicSite = (s: Site) => ({ ...s, creem_webhook_secret: s.creem_webhook_secret ? '••••••••' : null });
 
 app.get('/api/sites', async (c) => {
   const now = Date.now();
@@ -140,11 +163,11 @@ app.post('/api/sites', async (c) => {
     timezone: tz,
     currency: (b.currency || 'USD').toUpperCase().slice(0, 3),
     api_key: 'ml_' + randomId(16),
-    dodo_webhook_secret: null,
+    creem_webhook_secret: null,
     created_at: Date.now(),
   };
   await c.env.DB.prepare(
-    'INSERT INTO sites (id, name, domain, timezone, currency, api_key, dodo_webhook_secret, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO sites (id, name, domain, timezone, currency, api_key, creem_webhook_secret, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
   )
     .bind(site.id, site.name, site.domain, site.timezone, site.currency, site.api_key, null, site.created_at)
     .run();
@@ -168,11 +191,11 @@ app.patch('/api/sites/:id', async (c) => {
     next.timezone = b.timezone;
   }
   if (typeof b.currency === 'string' && /^[A-Za-z]{3}$/.test(b.currency)) next.currency = b.currency.toUpperCase();
-  if (typeof b.dodo_webhook_secret === 'string' && !b.dodo_webhook_secret.includes('•')) {
-    next.dodo_webhook_secret = b.dodo_webhook_secret.trim() || null;
+  if (typeof b.creem_webhook_secret === 'string' && !b.creem_webhook_secret.includes('•')) {
+    next.creem_webhook_secret = b.creem_webhook_secret.trim() || null;
   }
-  await c.env.DB.prepare('UPDATE sites SET name = ?, domain = ?, timezone = ?, currency = ?, dodo_webhook_secret = ? WHERE id = ?')
-    .bind(next.name, next.domain, next.timezone, next.currency, next.dodo_webhook_secret, site.id)
+  await c.env.DB.prepare('UPDATE sites SET name = ?, domain = ?, timezone = ?, currency = ?, creem_webhook_secret = ? WHERE id = ?')
+    .bind(next.name, next.domain, next.timezone, next.currency, next.creem_webhook_secret, site.id)
     .run();
   forgetSite(site.id);
   return c.json(publicSite(next));

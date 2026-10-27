@@ -43,7 +43,7 @@ export function Settings({ siteId }: { siteId: string }) {
   useEffect(() => {
     api<Site>(`/api/sites/${siteId}`).then((s) => {
       setSite(s);
-      setForm({ name: s.name, domain: s.domain, timezone: s.timezone, currency: s.currency, dodo_webhook_secret: s.dodo_webhook_secret ?? '' });
+      setForm({ name: s.name, domain: s.domain, timezone: s.timezone, currency: s.currency, creem_webhook_secret: s.creem_webhook_secret ?? '' });
     });
   }, [siteId]);
 
@@ -61,7 +61,7 @@ export function Settings({ siteId }: { siteId: string }) {
 
   if (!site) return null;
   const snippet = `<script\n  defer\n  data-website-id="${site.id}"\n  src="${origin}/js/script.js"\n></script>`;
-  const webhookUrl = `${origin}/api/webhooks/dodo/${site.id}`;
+  const webhookUrl = `${origin}/api/webhooks/creem/${site.id}`;
 
   return (
     <div className="mx-auto max-w-3xl space-y-5 px-4 py-8 sm:py-12">
@@ -130,54 +130,57 @@ async rewrites() {
       </Section>
 
       <Section
-        title="3. Connect Dodo Payments (revenue attribution)"
+        title="3. Connect Creem (revenue attribution)"
         desc="Payments are linked to the visitor who paid and credited to the source that brought them."
       >
         <ol className="list-decimal space-y-4 pl-5 text-sm">
           <li>
-            In Dodo Payments → <b>Developer → Webhooks</b>, add this endpoint and subscribe to <code>payment.succeeded</code> and{' '}
-            <code>refund.succeeded</code>:
+            In Creem → <b>Developers → Webhooks</b>, add this endpoint. Minilytics uses <code>checkout.completed</code>,{' '}
+            <code>subscription.paid</code>, <code>refund.created</code> and <code>dispute.created</code>:
             <div className="mt-2">
               <Code>{webhookUrl}</Code>
             </div>
           </li>
           <li>
-            Paste the webhook's <b>signing secret</b> (starts with <code>whsec_</code>):
+            Paste the webhook's <b>signing secret</b>:
             <div className="mt-2 flex gap-2">
               <input
                 className="input font-mono"
                 type="password"
                 placeholder="whsec_..."
-                value={form.dodo_webhook_secret ?? ''}
-                onChange={(e) => setForm({ ...form, dodo_webhook_secret: e.target.value })}
+                value={form.creem_webhook_secret ?? ''}
+                onChange={(e) => setForm({ ...form, creem_webhook_secret: e.target.value })}
               />
-              <button className="btn-dark" onClick={() => save({ dodo_webhook_secret: form.dodo_webhook_secret ?? '' }, 'Webhook secret saved')}>
+              <button className="btn-dark" onClick={() => save({ creem_webhook_secret: form.creem_webhook_secret ?? '' }, 'Webhook secret saved')}>
                 Save
               </button>
             </div>
-            {site.dodo_webhook_secret && <p className="mt-1 text-xs text-emerald-600">✓ Secret configured</p>}
+            {site.creem_webhook_secret && <p className="mt-1 text-xs text-emerald-600">✓ Secret configured</p>}
           </li>
           <li>
             Pass the visitor cookies as metadata when you create a checkout (this is what makes attribution exact):
             <div className="mt-2">
-              <Code>{`import DodoPayments from 'dodopayments';
-import { cookies } from 'next/headers';
+              <Code>{`import { cookies } from 'next/headers';
 
-const dodo = new DodoPayments({ bearerToken: process.env.DODO_PAYMENTS_API_KEY });
 const jar = await cookies();
 
-const session = await dodo.checkoutSessions.create({
-  product_cart: [{ product_id: 'pdt_xxx', quantity: 1 }],
-  return_url: 'https://${site.domain}/thanks',
-  metadata: {
-    ml_visitor_id: jar.get('ml_vid')?.value ?? '',
-    ml_session_id: jar.get('ml_sid')?.value ?? '',
-  },
-});`}</Code>
+const res = await fetch('https://api.creem.io/v1/checkouts', {
+  method: 'POST',
+  headers: { 'x-api-key': process.env.CREEM_API_KEY!, 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    product_id: 'prod_xxx',
+    success_url: 'https://${site.domain}/thanks',
+    metadata: {
+      ml_visitor_id: jar.get('ml_vid')?.value ?? '',
+      ml_session_id: jar.get('ml_sid')?.value ?? '',
+    },
+  }),
+});
+const { checkout_url } = await res.json();`}</Code>
             </div>
             <p className="mt-2 text-stone-500">
-              Using Dodo <b>payment links</b> (checkout.dodopayments.com/buy/…) instead? Nothing to do — the script adds the metadata to those links
-              automatically when clicked. In the browser you can also read the ids with <code>window.minilytics.attribution()</code>.
+              In the browser you can read the ids with <code>window.minilytics.attribution()</code>. Pages still on the Glance snippet can keep
+              passing <code>glance.metadata()</code>; its <code>glance_vid</code> is understood too.
             </p>
             <p className="mt-2 text-stone-500">
               Fallbacks if metadata is missing: the customer's email is matched to visitors you <code>identify()</code>, and renewals are matched to
@@ -271,7 +274,7 @@ function AiSetup({ site, origin }: { site: Site; origin: string }) {
         <div>
           <h2 className="text-lg font-semibold">✨ Set up with AI</h2>
           <p className="mt-1 max-w-lg text-sm text-stone-600">
-            Copy this prompt into Claude Code, Cursor or any coding AI opened in your project. It installs the script, connects Dodo Payments
+            Copy this prompt into Claude Code, Cursor or any coding AI opened in your project. It installs the script, connects Creem
             attribution, identifies users and adds button goals, using this site's real values. It asks you only what it can't find in your code.
           </p>
         </div>
@@ -291,7 +294,7 @@ function AiSetup({ site, origin }: { site: Site; origin: string }) {
       </button>
       {open && <pre className="code mt-3 max-h-96 whitespace-pre-wrap">{prompt}</pre>}
       <p className="mt-3 text-xs text-stone-500">
-        The AI handles the code. You still connect the Dodo webhook yourself (step 3 below), because that's done in Dodo's dashboard.
+        The AI handles the code. You still connect the Creem webhook yourself (step 3 below), because that's done in Creem's dashboard.
       </p>
     </section>
   );

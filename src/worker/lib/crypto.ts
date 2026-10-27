@@ -5,13 +5,6 @@ export function randomId(bytes = 12): string {
   return Array.from(a, (b) => b.toString(36).padStart(2, '0')).join('').slice(0, bytes * 2);
 }
 
-function b64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
 function bytesToB64(bytes: ArrayBuffer): string {
   let s = '';
   for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
@@ -30,31 +23,24 @@ function safeEqual(a: string, b: string): boolean {
   return r === 0;
 }
 
+function bytesToHex(bytes: ArrayBuffer): string {
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 /**
- * Verify a Standard Webhooks signature (used by Dodo Payments).
- * Signed content is `${id}.${timestamp}.${body}`, HMAC-SHA256 with the base64 secret after `whsec_`.
+ * Verify Creem's `creem-signature` header: HMAC-SHA256 of the raw body with the webhook secret, hex encoded.
+ * Base64 and a `sha256=` prefix are accepted too, so a signature in either common shape still verifies.
  */
-export async function verifyStandardWebhook(
-  secret: string,
-  headers: { id: string | null; timestamp: string | null; signature: string | null },
-  body: string,
-  now = Date.now(),
-): Promise<boolean> {
-  const { id, timestamp, signature } = headers;
-  if (!id || !timestamp || !signature) return false;
-  const ts = Number(timestamp);
-  if (!Number.isFinite(ts) || Math.abs(now / 1000 - ts) > 5 * 60) return false;
-  let key: Uint8Array<ArrayBuffer>;
-  try {
-    key = b64ToBytes(secret.startsWith('whsec_') ? secret.slice(6) : secret);
-  } catch {
-    return false;
-  }
-  const expected = bytesToB64(await hmac(key, `${id}.${timestamp}.${body}`));
+export async function verifyCreemSignature(secret: string, signature: string | null, body: string): Promise<boolean> {
+  if (!secret.trim() || !signature) return false;
+  const sum = await hmac(enc.encode(secret.trim()), body);
+  const hex = bytesToHex(sum);
+  const b64 = bytesToB64(sum);
   return signature
-    .split(' ')
-    .map((s) => s.split(',')[1] ?? '')
-    .some((sig) => safeEqual(sig, expected));
+    .trim()
+    .split(/[\s,]+/)
+    .map((s) => s.replace(/^(sha256|v1)=/i, ''))
+    .some((sig) => safeEqual(sig.toLowerCase(), hex) || safeEqual(sig, b64));
 }
 
 /** Sign a value for the dashboard login cookie. */
@@ -72,6 +58,8 @@ export async function verifyToken(secret: string, token: string | undefined): Pr
   return safeEqual(expected, token) ? value : null;
 }
 
-export function passwordsMatch(a: string, b: string): boolean {
-  return safeEqual(a, b);
+/** Compares digests rather than the strings, so the time taken says nothing about the password's length. */
+export async function passwordsMatch(a: string, b: string): Promise<boolean> {
+  const [x, y] = await Promise.all([a, b].map((s) => crypto.subtle.digest('SHA-256', enc.encode(s))));
+  return safeEqual(bytesToHex(x), bytesToHex(y));
 }

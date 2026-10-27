@@ -2,7 +2,9 @@ import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { classify } from '../src/shared/sources';
 import { belongsTo, normalizePath } from '../src/worker/collect';
-import { verifyStandardWebhook } from '../src/worker/lib/crypto';
+import { glanceType } from '../src/worker/glance';
+import { verifyCreemSignature } from '../src/worker/lib/crypto';
+import { parseCreemEvent } from '../src/worker/payments';
 import { bucketLabels, resolveRange, startOfDay, tzOffset } from '../src/worker/lib/time';
 import { isBot, parseUA } from '../src/worker/lib/ua';
 
@@ -85,18 +87,111 @@ describe('time ranges', () => {
   });
 });
 
-describe('Standard Webhooks (Dodo)', () => {
-  const key = Buffer.from('super-secret-key-bytes');
-  const secret = 'whsec_' + key.toString('base64');
-  const body = '{"type":"payment.succeeded"}';
-  const ts = String(Math.floor(Date.now() / 1000));
-  const sig = createHmac('sha256', key).update(`msg_1.${ts}.${body}`).digest('base64');
-  it('accepts a valid signature (also among several)', async () => {
-    expect(await verifyStandardWebhook(secret, { id: 'msg_1', timestamp: ts, signature: `v1,${sig}` }, body)).toBe(true);
-    expect(await verifyStandardWebhook(secret, { id: 'msg_1', timestamp: ts, signature: `v1,old v1,${sig}` }, body)).toBe(true);
+describe('Creem webhook signature', () => {
+  const secret = 'whsec_creem_test_secret';
+  const body = '{"eventType":"checkout.completed"}';
+  const hex = createHmac('sha256', secret).update(body).digest('hex');
+  it('accepts the hex HMAC Creem sends', async () => {
+    expect(await verifyCreemSignature(secret, hex, body)).toBe(true);
+    expect(await verifyCreemSignature(secret, `sha256=${hex}`, body)).toBe(true);
+    expect(await verifyCreemSignature(secret, createHmac('sha256', secret).update(body).digest('base64'), body)).toBe(true);
   });
-  it('rejects tampering and stale timestamps', async () => {
-    expect(await verifyStandardWebhook(secret, { id: 'msg_1', timestamp: ts, signature: `v1,${sig}` }, body + ' ')).toBe(false);
-    expect(await verifyStandardWebhook(secret, { id: 'msg_1', timestamp: String(Number(ts) - 3600), signature: `v1,${sig}` }, body)).toBe(false);
+  it('rejects tampering, wrong secrets and missing headers', async () => {
+    expect(await verifyCreemSignature(secret, hex, body + ' ')).toBe(false);
+    expect(await verifyCreemSignature('other', hex, body)).toBe(false);
+    expect(await verifyCreemSignature(secret, null, body)).toBe(false);
+    expect(await verifyCreemSignature('', hex, body)).toBe(false);
+  });
+});
+
+describe('Creem events', () => {
+  const customer = { id: 'cust_1', object: 'customer', email: 'Jane@Acme.com', name: 'Jane', country: 'NL' };
+  const product = { id: 'prod_1', name: 'Pro', price: 1000, currency: 'EUR' };
+
+  it('reads a checkout: order amount net of tax, metadata, subscription', () => {
+    const e = parseCreemEvent({
+      eventType: 'checkout.completed',
+      created_at: 1728734325927,
+      object: {
+        id: 'ch_1',
+        object: 'checkout',
+        order: { id: 'ord_1', amount: 1210, tax_amount: 210, currency: 'EUR', status: 'paid', created_at: '2024-10-12T11:58:33.097Z' },
+        product,
+        customer,
+        subscription: { id: 'sub_1', object: 'subscription' },
+        metadata: { ml_visitor_id: 'vid-12345678', ml_session_id: 'sid-12345678' },
+      },
+    });
+    expect(e).toEqual({
+      kind: 'payment',
+      id: 'ord_1',
+      ts: Date.parse('2024-10-12T11:58:33.097Z'),
+      amount: 1000,
+      currency: 'EUR',
+      subscriptionId: 'sub_1',
+      visitorId: 'vid-12345678',
+      sessionId: 'sid-12345678',
+      customerId: 'cust_1',
+      email: 'jane@acme.com',
+      name: 'Jane',
+    });
+  });
+
+  it('keys a checkout on its transaction when the order names one', () => {
+    const e = parseCreemEvent({ eventType: 'checkout.completed', object: { order: { id: 'ord_1', transaction: 'tran_1', amount: 500, currency: 'USD' } } });
+    expect(e).toMatchObject({ kind: 'payment', id: 'tran_1', amount: 500 });
+  });
+
+  it("understands Glance's glance_vid metadata", () => {
+    const e = parseCreemEvent({ eventType: 'checkout.completed', object: { order: { id: 'ord_2', amount: 500 }, metadata: { glance_vid: 'abcdef0123456789' } } });
+    expect(e).toMatchObject({ visitorId: 'abcdef0123456789' });
+  });
+
+  it('reads a renewal from subscription.paid, priced from the product when no transaction is attached', () => {
+    const e = parseCreemEvent({
+      eventType: 'subscription.paid',
+      created_at: 1731412800000,
+      object: {
+        id: 'sub_1',
+        object: 'subscription',
+        product,
+        customer,
+        last_transaction_id: 'tran_9',
+        last_transaction_date: '2024-11-12T12:00:00.000Z',
+        metadata: { ml_visitor_id: 'vid-12345678' },
+      },
+    });
+    expect(e).toMatchObject({ kind: 'payment', id: 'tran_9', amount: 1000, currency: 'EUR', subscriptionId: 'sub_1', ts: Date.parse('2024-11-12T12:00:00.000Z') });
+  });
+
+  it('reads refunds and disputes with the payments they reverse', () => {
+    expect(
+      parseCreemEvent({
+        eventType: 'refund.created',
+        object: { id: 'ref_1', refund_amount: 1000, refund_currency: 'EUR', transaction: { id: 'tran_1' }, order: { id: 'ord_1' }, created_at: 1738000000000 },
+      }),
+    ).toEqual({ kind: 'refund', id: 'ref_1', ts: 1738000000000, amount: 1000, currency: 'EUR', refersTo: ['tran_1', 'ord_1'] });
+    expect(parseCreemEvent({ eventType: 'dispute.created', object: { id: 'dis_1', amount: 500, transaction: 'tran_2' } })).toMatchObject({
+      kind: 'refund',
+      amount: 500,
+      refersTo: ['tran_2'],
+    });
+  });
+
+  it('ignores events that move no money', () => {
+    expect(parseCreemEvent({ eventType: 'subscription.active', object: { id: 'sub_1' } })).toBeNull();
+    expect(parseCreemEvent({ eventType: 'checkout.completed', object: {} })).toBeNull();
+  });
+});
+
+describe('Glance snippet compatibility', () => {
+  it('maps Glance messages to event types', () => {
+    expect(glanceType('pageview')).toBe('pageview');
+    expect(glanceType('')).toBe('pageview');
+    expect(glanceType('$ping')).toBe('ping');
+    expect(glanceType('$identify')).toBe('identify');
+    expect(glanceType('Outbound link')).toBe('outbound');
+    expect(glanceType('signup')).toBe('goal');
+    expect(glanceType('$reserved')).toBeNull();
   });
 });

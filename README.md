@@ -114,22 +114,31 @@ https://yoursite.com/?ref=launch-tweet            (short version)
 For SEO, Google never shares the search keyword, but **Entry page** with the **Google** referrer tells you which
 article people found you through.
 
-## Revenue attribution with Dodo Payments
+## Revenue attribution with Creem
 
-1. In Dodo → Developer → Webhooks, add `https://YOUR-HOST/api/webhooks/dodo/SITE_ID` and subscribe to
-   `payment.succeeded` and `refund.succeeded`. Paste the signing secret (`whsec_…`) into the site settings.
+1. In Creem → Developers → Webhooks, add `https://YOUR-HOST/api/webhooks/creem/SITE_ID`. Minilytics uses
+   `checkout.completed`, `subscription.paid`, `refund.created` and `dispute.created`; other events are acknowledged
+   and ignored. Paste the webhook's signing secret into the site settings.
 2. Pass the visitor cookies as metadata when creating a checkout:
 
 ```ts
 const jar = await cookies(); // next/headers
-await dodo.checkoutSessions.create({
-  product_cart: [{ product_id: 'pdt_xxx', quantity: 1 }],
-  metadata: { ml_visitor_id: jar.get('ml_vid')?.value ?? '', ml_session_id: jar.get('ml_sid')?.value ?? '' },
+await fetch('https://api.creem.io/v1/checkouts', {
+  method: 'POST',
+  headers: { 'x-api-key': process.env.CREEM_API_KEY!, 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    product_id: 'prod_xxx',
+    metadata: { ml_visitor_id: jar.get('ml_vid')?.value ?? '', ml_session_id: jar.get('ml_sid')?.value ?? '' },
+  }),
 });
 ```
 
-Using Dodo **payment links**? The script adds `metadata_ml_visitor_id` / `metadata_ml_session_id` to any
-`checkout.dodopayments.com` link when it's clicked, so there's nothing to do.
+Static Creem payment links can't carry metadata; payments through them are attributed by matching the customer's
+email to visitors you `identify()`.
+
+Amounts are recorded after discounts and before tax. A subscription's first payment is announced by both
+`checkout.completed` and `subscription.paid`; it's counted once, and later `subscription.paid` events are renewals.
+When a renewal event carries no transaction amount, the product's price is used.
 
 **How credit is given:** a payment goes to the paying visitor's last visit that came from a real source (last non-direct
 touch). So "clicked a tweet, came back directly 17 days later and paid" is credited to the tweet. If metadata is
@@ -143,6 +152,19 @@ curl -X POST https://YOUR-HOST/api/v1/payments -H "Authorization: Bearer ml_..."
   -d '{"transaction_id":"txn_1","amount":29.99,"currency":"USD","visitor_id":"<ml_vid cookie>","email":"jane@acme.com"}'
 ```
 
+## Glance compatibility
+
+Sites that still embed the [Glance](https://github.com/chrisgreg/glance) snippet keep working against this deployment:
+
+- `/glance.js` serves the Glance snippet and `POST /api/v1/collect` accepts its events. Create the site with the same id
+  as the snippet's `data-site` (sites created in the dashboard get new ids). Visits are cut after 30 minutes of
+  inactivity, the 30-second heartbeat counts as engaged time, `glance()` events become goals, `glance.identify()`
+  names the visitor, and outbound clicks show under Exit links.
+- Creem webhooks registered at Glance's `/api/v1/creem/webhook/SITE_ID` are served too, and `glance_vid` in checkout
+  metadata attributes the payment like `ml_visitor_id`.
+
+Data stored by Glance isn't imported.
+
 ## Accuracy notes
 
 No analytics tool is 100% accurate. These are the main gaps and how this project handles them:
@@ -152,7 +174,7 @@ No analytics tool is 100% accurate. These are the main gaps and how this project
 - **Safari** keeps cookies set by JavaScript for at most 7 days. A Safari visitor who returns after more than a week counts as new. The
   email fallback above recovers most of these payments.
 - **Bots** are filtered by user agent and the `navigator.webdriver` flag.
-- Revenue in a different currency than the site's is converted only when Dodo gives a settlement amount in the site's currency.
+- Revenue is recorded in the currency Creem charged; it isn't converted to the site's currency.
 
 ## Local development
 
@@ -169,8 +191,8 @@ npm run smoke                         # end-to-end test against the running dev 
 
 ## How it's built
 
-- `public/js/script.js`: the tracker, 7 KB (about 3 KB gzipped). It handles cookies, pageviews, engaged time, goals, outbound links and Dodo link tagging
-- `src/worker`: a Hono app on Cloudflare Workers that handles event ingestion, the Dodo webhook, the payments and goals API, and stats queries on D1 (SQLite)
+- `public/js/script.js`: the tracker, 7 KB (about 3 KB gzipped). It handles cookies, pageviews, engaged time, goals, and outbound links
+- `src/worker`: a Hono app on Cloudflare Workers that handles event ingestion, the Creem webhook, the payments and goals API, and stats queries on D1 (SQLite)
 - `src/dashboard`: the React dashboard (Vite, Tailwind, Recharts), served as static files by the same Worker
 - `migrations/`: the database schema
 

@@ -29,7 +29,7 @@ export interface Site {
   timezone: string;
   currency: string;
   api_key: string;
-  dodo_webhook_secret: string | null;
+  creem_webhook_secret: string | null;
   created_at: number;
   visitors24h?: number;
   online?: number;

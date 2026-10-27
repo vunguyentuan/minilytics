@@ -6,7 +6,7 @@ import { isBot, parseUA } from './lib/ua';
 const TYPES = new Set(['pageview', 'goal', 'outbound', 'ping', 'identify']);
 const MAX_PING_MS = 10 * 60_000;
 
-interface Payload {
+export interface Payload {
   w: string;
   t: string;
   u: string;
@@ -84,7 +84,7 @@ export interface Geo {
  * Visitor location. When the script is proxied through your own domain (to dodge ad blockers),
  * Cloudflare sees the proxy's location, so trust the proxy's geo headers when present (Vercel sets these).
  */
-function geoOf(c: Context<AppEnv>): Geo {
+export function geoOf(c: Context<AppEnv>): Geo {
   const h = (n: string) => {
     const v = c.req.header(n);
     try {

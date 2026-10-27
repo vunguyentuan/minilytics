@@ -69,7 +69,7 @@ for (let d = 34; d >= 0; d--) {
       return e;
     });
     if (!bounce && rand() < 0.25) events.push([t, 'goal', 'signup_click', pages.at(-1)]);
-    if (wantsToBuy) events.push([t + 1000, 'goal', 'checkout_click', '/pricing'], [t + 2000, 'outbound', 'https://checkout.dodopayments.com/buy/pdt_pro', '/pricing']);
+    if (wantsToBuy) events.push([t + 1000, 'goal', 'checkout_click', '/pricing'], [t + 2000, 'outbound', 'https://www.creem.io/payment/prod_pro', '/pricing']);
     else if (!bounce && rand() < 0.1) events.push([t, 'outbound', pick(['https://github.com/shipkit', 'https://x.com/shipkit', 'https://discord.gg/shipkit']), pages.at(-1)]);
     const goals = events.filter((e) => e[1] === 'goal').length;
     const last = Math.min(now, events.at(-1)[0] + 5000);
@@ -83,7 +83,7 @@ for (let d = 34; d >= 0; d--) {
     for (const [ts, type, n, p] of events) out.push(`INSERT INTO events (site_id, session_id, visitor_id, ts, type, name, path) VALUES ('${siteId}', '${sid}', '${vid}', ${ts}, '${type}', ${q(n)}, ${q(p)});`);
     if (paid) {
       const amount = pick([4900, 9900, 9900, 16900, 29900]);
-      out.push(`INSERT INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name) VALUES ('pay_demo_${++payN}', '${siteId}', 'dodo', ${t + 60_000 > now ? now - 1000 : t + 60_000}, ${amount}, 'payment', 'USD', '${vid}', '${sid}', 'cus_${payN}', ${q(name.toLowerCase().replace(' ', '.') + '@example.com')}, ${q(name)});`);
+      out.push(`INSERT INTO payments (id, site_id, provider, ts, amount, kind, currency, visitor_id, session_id, customer_id, email, name) VALUES ('ord_demo_${++payN}', '${siteId}', 'creem', ${t + 60_000 > now ? now - 1000 : t + 60_000}, ${amount}, 'payment', 'USD', '${vid}', '${sid}', 'cus_${payN}', ${q(name.toLowerCase().replace(' ', '.') + '@example.com')}, ${q(name)});`);
     }
   }
 }

@@ -4,6 +4,12 @@
   "main": "src/worker/index.ts",
   "compatibility_date": "2025-09-01",
   "observability": { "enabled": true },
+  // The hostnames Glance used to serve, so sites embedding the Glance snippet keep reporting.
+  "routes": [
+    { "pattern": "a.chronoid.app", "custom_domain": true },
+    { "pattern": "a.smoothcapture.app", "custom_domain": true },
+    { "pattern": "a.shotshot.app", "custom_domain": true }
+  ],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
@@ -16,7 +22,7 @@
       "binding": "DB",
       "database_name": "minilytics",
       // Replace with the id printed by `npx wrangler d1 create minilytics`.
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "64ec2d8b-567d-456e-b21e-f9d4b654117e",
       "migrations_dir": "migrations"
     }
   ]

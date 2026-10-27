@@ -23,15 +23,16 @@ export function buildAiPrompt(site: Site, origin: string): string {
 - Keep the exact attributes. Load it once only. Single-page-app navigation is tracked automatically; do not add manual pageview calls.
 - If the project has a Content-Security-Policy, allow ${origin} in script-src and connect-src.
 
-## Task 2 — Revenue attribution with Dodo Payments (most important)
-The script stores two first-party cookies: \`ml_vid\` (visitor id) and \`ml_sid\` (session id). Every Dodo payment must carry them as metadata so Minilytics knows which visitor (and therefore which tweet / article / Google page) made the money.
-- Search the codebase for Dodo usage: "dodopayments", "DodoPayments", "checkoutSessions.create", "payments.create", "subscriptions.create", "checkout.dodopayments.com", "/buy/".
-- Where a checkout/payment/subscription is created on the SERVER, read the cookies from the incoming request and MERGE them into the existing metadata (never drop existing metadata keys):
+## Task 2 — Revenue attribution with Creem (most important)
+The script stores two first-party cookies: \`ml_vid\` (visitor id) and \`ml_sid\` (session id). Every Creem checkout must carry them as metadata so Minilytics knows which visitor (and therefore which tweet / article / Google page) made the money.
+- Search the codebase for Creem usage: "creem", "api.creem.io", "test-api.creem.io", "/v1/checkouts", "createCheckout", "checkout_url", "creem.io/payment".
+- Where a checkout is created on the SERVER (POST /v1/checkouts or an SDK's createCheckout), read the cookies from the incoming request and MERGE them into the existing metadata (never drop existing metadata keys):
     metadata: { ...existingMetadata, ml_visitor_id: <cookie ml_vid> ?? '', ml_session_id: <cookie ml_sid> ?? '' }
   Next.js App Router example: const jar = await cookies(); jar.get('ml_vid')?.value
 - If the checkout request is made from the BROWSER to the server (fetch/axios), it normally already sends cookies on the same domain. If the API is on a different domain, read the ids in the browser with window.minilytics.attribution() (returns { ml_visitor_id, ml_session_id }) and send them in the request body, then put them in metadata on the server.
-- Static Dodo payment links (<a href="https://checkout.dodopayments.com/buy/...">) need no change — the script adds metadata to them automatically on click. But if code redirects to a payment link with JavaScript (window.location = ...), append the params yourself: ?metadata_ml_visitor_id=<id>&metadata_ml_session_id=<id> using window.minilytics.attribution().
-- Do NOT touch Dodo webhooks in this codebase for Minilytics. I connect Dodo → Minilytics myself in the Dodo dashboard (webhook URL: ${origin}/api/webhooks/dodo/${site.id}).
+- If the code already passes glance.metadata() (glance_vid) into checkout metadata, keep it; Minilytics understands it. Add the ml_ ids alongside.
+- Static Creem payment links (creem.io/payment/prod_...) cannot carry metadata. Tell me where they are; for those, attribution falls back to matching the customer's email with identify() (Task 3).
+- Do NOT touch Creem webhooks in this codebase for Minilytics. I connect Creem → Minilytics myself in the Creem dashboard (webhook URL: ${origin}/api/webhooks/creem/${site.id}).
 
 ## Task 3 — Identify logged-in users
 Right after a successful login/signup (and on app load when a user session exists), call:

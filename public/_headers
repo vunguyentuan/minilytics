@@ -1,3 +1,7 @@
 /js/script.js
   Access-Control-Allow-Origin: *
   Cache-Control: public, max-age=3600
+
+/glance.js
+  Access-Control-Allow-Origin: *
+  Cache-Control: public, max-age=3600
