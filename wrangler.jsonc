@@ -4,11 +4,13 @@
   "main": "src/worker/index.ts",
   "compatibility_date": "2025-09-01",
   "observability": { "enabled": true },
-  // The hostnames Glance used to serve, so sites embedding the Glance snippet keep reporting.
+  // The hostnames Glance used to serve, so sites embedding the Glance snippet keep reporting,
+  // and a.madebyvu.com for the *.madebyvu.com app sites (Squish, Lights Out).
   "routes": [
     { "pattern": "a.chronoid.app", "custom_domain": true },
     { "pattern": "a.smoothcapture.app", "custom_domain": true },
-    { "pattern": "a.shotshot.app", "custom_domain": true }
+    { "pattern": "a.shotshot.app", "custom_domain": true },
+    { "pattern": "a.madebyvu.com", "custom_domain": true }
   ],
   "assets": {
     "directory": "./dist",
