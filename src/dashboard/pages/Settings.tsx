@@ -4,7 +4,7 @@ import { ArrowLeftIcon, CheckIcon, ExternalIcon, EyeIcon, EyeOffIcon, RefreshIco
 import { Header } from '../components/Header';
 import { Code, CopyButton, Link, Spinner } from '../components/ui';
 import { buildAiPrompt } from '../lib/aiPrompt';
-import { api, type InstallStatus, type Site } from '../lib/api';
+import { api, SITE_LIST, type InstallStatus, type Site } from '../lib/api';
 import { confirmDialog, toast } from '../lib/feedback';
 import { fmtAgo } from '../lib/format';
 import { useDocumentTitle, useNow, useVisibleInterval } from '../lib/hooks';
@@ -35,7 +35,7 @@ function Section({ id, title, desc, children, tone }: { id: string; title: React
 export function Settings({ siteId }: { siteId: string }) {
   const [site, setSite] = useState<Site | null>(null);
   const [loadError, setLoadError] = useState('');
-  const { data: sites } = useApi<Site[]>('/api/sites');
+  const { data: sites } = useApi<Site[]>(SITE_LIST, 0, { persist: true });
   const origin = window.location.origin;
   const welcome = new URLSearchParams(window.location.search).has('welcome');
   useDocumentTitle(site ? `Settings · ${site.name}` : 'Settings');
@@ -431,16 +431,17 @@ function WebhookSecret({ site, onSaved }: { site: Site; onSaved: (s: Site) => vo
 
 function ApiKey({ site, onRotated }: { site: Site; onRotated: (key: string) => void }) {
   const [shown, setShown] = useState(false);
+  const key = site.api_key ?? ''; // always there: this page loads the site from /api/sites/:id
   return (
     <div className="flex flex-col gap-2 sm:flex-row">
       <div className="relative flex-1">
-        <input className="input pr-10 font-mono" readOnly value={shown ? site.api_key : '•'.repeat(Math.min(site.api_key.length, 28))} aria-label="API key" onFocus={(e) => shown && e.target.select()} />
+        <input className="input pr-10 font-mono" readOnly value={shown ? key : '•'.repeat(Math.min(key.length, 28))} aria-label="API key" onFocus={(e) => shown && e.target.select()} />
         <button className="absolute right-1 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-stone-400 hover:text-ink" onClick={() => setShown(!shown)} aria-label={shown ? 'Hide API key' : 'Show API key'}>
           {shown ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
         </button>
       </div>
       <div className="flex gap-2">
-        <CopyButton text={site.api_key} className="btn flex-1 sm:flex-none" onCopied={() => toast('API key copied')} />
+        <CopyButton text={key} className="btn flex-1 sm:flex-none" onCopied={() => toast('API key copied')} />
         <button
           className="btn flex-1 sm:flex-none"
           onClick={async () => {

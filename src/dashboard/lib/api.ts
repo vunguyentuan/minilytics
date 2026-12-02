@@ -27,13 +27,17 @@ export async function api<T = any>(path: string, init?: RequestInit & { json?: u
   return data as T;
 }
 
+/** The site list without stats or secrets, for the site switcher. Safe to keep in localStorage. */
+export const SITE_LIST = '/api/sites?lite=1';
+
 export interface Site {
   id: string;
   name: string;
   domain: string;
   timezone: string;
   currency: string;
-  api_key: string;
+  /** Only from /api/sites/:id and the full /api/sites list, never from SITE_LIST. */
+  api_key?: string;
   creem_webhook_secret: string | null;
   created_at: number;
   visitors24h?: number;

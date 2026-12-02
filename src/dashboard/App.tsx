@@ -3,6 +3,7 @@ import { Logo } from './components/Logo';
 import { ConfirmHost, Toaster } from './components/ui';
 import { api } from './lib/api';
 import { navigate, usePath } from './lib/router';
+import { clearApiCache } from './lib/useApi';
 import { useTheme } from './lib/theme';
 import { Dashboard } from './pages/Dashboard';
 import { Login } from './pages/Login';
@@ -11,21 +12,41 @@ import { Sites } from './pages/Sites';
 
 export { navigate };
 
+const AUTH_HINT = 'ml:signed-in';
+
 export function App() {
   const path = usePath();
-  const [auth, setAuth] = useState<boolean | null>(null);
+  // Signed in last time: render straight away so the page's data loads alongside the login check instead of
+  // after it. If the cookie has expired, the check (or any 401) brings the login form back.
+  const [auth, setAuthState] = useState<boolean | null>(() => (localStorage.getItem(AUTH_HINT) ? true : null));
   useTheme(); // keeps the dark class in step with the system setting
 
   useEffect(() => {
-    api<{ loggedIn: boolean }>('/api/auth/me').then((r) => setAuth(r.loggedIn), () => setAuth(false));
+    const setAuth = (v: boolean) => {
+      setAuthState(v);
+      try {
+        if (v) localStorage.setItem(AUTH_HINT, '1');
+        else localStorage.removeItem(AUTH_HINT);
+      } catch {}
+      if (!v) clearApiCache();
+    };
+    api<{ loggedIn: boolean }>('/api/auth/me').then(
+      (r) => setAuth(r.loggedIn),
+      () => setAuthState((a) => a ?? false), // offline: keep showing what we have
+    );
     const out = () => setAuth(false);
+    const login = () => setAuth(true);
     window.addEventListener('ml:logout', out);
-    return () => window.removeEventListener('ml:logout', out);
+    window.addEventListener('ml:login', login);
+    return () => {
+      window.removeEventListener('ml:logout', out);
+      window.removeEventListener('ml:login', login);
+    };
   }, []);
 
   let page: ReactNode;
   if (auth === null) page = <Boot />;
-  else if (!auth) page = <Login onLogin={() => setAuth(true)} />;
+  else if (!auth) page = <Login onLogin={() => window.dispatchEvent(new Event('ml:login'))} />;
   else {
     const settings = /^\/site\/([\w-]+)\/settings\/?$/.exec(path);
     const site = /^\/site\/([\w-]+)\/?$/.exec(path);

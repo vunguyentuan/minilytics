@@ -2,7 +2,7 @@ import { Hono, type Context, type Next } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { cors } from 'hono/cors';
 import { handleEvent } from './collect';
-import { forgetSite, type AppEnv, type Site } from './env';
+import { forgetSite, getSite, type AppEnv, type Site } from './env';
 import { passwordsMatch, randomId, signToken, verifyToken } from './lib/crypto';
 import { handleGlanceCollect } from './glance';
 import { currencyDecimals, handleCreemWebhook, handleGoalApi, handlePaymentApi } from './payments';
@@ -102,8 +102,15 @@ const requireAuth = async (c: Context<AppEnv>, next: Next) => {
 app.use('/api/sites', requireAuth);
 app.use('/api/sites/*', requireAuth);
 
+// Stats reads take the site from the per-isolate cache: every dashboard request would otherwise spend a D1
+// round trip on it before its real queries, queued behind the other panels' queries. Writes and the
+// settings page read it fresh.
 const loadSite = async (c: Context<AppEnv>, next: Next) => {
-  const site = await c.env.DB.prepare('SELECT * FROM sites WHERE id = ?').bind(c.req.param('id')).first<Site>();
+  const id = c.req.param('id')!;
+  const cached = c.req.method === 'GET' && /^\/api\/sites\/[^/]+\/./.test(c.req.path);
+  const site = cached
+    ? await getSite(c.env.DB, id)
+    : await c.env.DB.prepare('SELECT * FROM sites WHERE id = ?').bind(id).first<Site>();
   if (!site) return c.json({ error: 'site not found' }, 404);
   c.set('site', site);
   await next();
@@ -132,21 +139,33 @@ function validTimezone(tz: string) {
 const publicSite = (s: Site) => ({ ...s, creem_webhook_secret: s.creem_webhook_secret ? '••••••••' : null });
 
 app.get('/api/sites', async (c) => {
+  // ?lite=1: just the list, for the site switcher on the dashboard and settings pages. No secrets, so the
+  // dashboard can keep it between visits and start loading stats before this call returns.
+  if (c.req.query('lite')) {
+    const res = await c.env.DB.prepare('SELECT * FROM sites ORDER BY created_at').all<Site>();
+    return c.json(
+      res.results.map(({ api_key: _, ...s }) => ({ ...s, creem_webhook_secret: s.creem_webhook_secret ? '••••••••' : null, decimals: currencyDecimals(s.currency) })),
+    );
+  }
   const now = Date.now();
   const DAY = 86_400_000;
+  // `site_id IN (SELECT id FROM sites)` lets SQLite seek the (site_id, time) indexes per site instead of
+  // scanning every session ever recorded.
   const [sites, stats, days, revenue] = await c.env.DB.batch([
     c.env.DB.prepare('SELECT * FROM sites ORDER BY created_at'),
     c.env.DB.prepare(
       `SELECT site_id, COUNT(DISTINCT visitor_id) AS visitors,
               COUNT(DISTINCT CASE WHEN last_seen_at > ? THEN visitor_id END) AS online
-       FROM sessions WHERE started_at > ? GROUP BY site_id`,
+       FROM sessions WHERE site_id IN (SELECT id FROM sites) AND started_at > ? GROUP BY site_id`,
     ).bind(now - 5 * 60_000, now - DAY),
     // Visitors per rolling 24h over the last 14 days, for the sparkline on each site card.
     c.env.DB.prepare(
       `SELECT site_id, CAST((? - started_at) / ${DAY} AS INTEGER) AS d, COUNT(DISTINCT visitor_id) AS visitors
-       FROM sessions WHERE started_at > ? GROUP BY site_id, d`,
+       FROM sessions WHERE site_id IN (SELECT id FROM sites) AND started_at > ? GROUP BY site_id, d`,
     ).bind(now, now - 14 * DAY),
-    c.env.DB.prepare('SELECT site_id, COALESCE(SUM(amount), 0) AS revenue FROM payments WHERE ts > ? GROUP BY site_id').bind(now - 30 * DAY),
+    c.env.DB.prepare(
+      'SELECT site_id, COALESCE(SUM(amount), 0) AS revenue FROM payments WHERE site_id IN (SELECT id FROM sites) AND ts > ? GROUP BY site_id',
+    ).bind(now - 30 * DAY),
   ]);
   const by = new Map((stats.results as any[]).map((r) => [r.site_id, r]));
   const rev = new Map((revenue.results as any[]).map((r) => [r.site_id, r.revenue as number]));
@@ -221,6 +240,7 @@ app.patch('/api/sites/:id', async (c) => {
 app.post('/api/sites/:id/rotate-key', async (c) => {
   const key = 'ml_' + randomId(16);
   await c.env.DB.prepare('UPDATE sites SET api_key = ? WHERE id = ?').bind(key, c.get('site').id).run();
+  forgetSite(c.get('site').id);
   return c.json({ api_key: key });
 });
 

@@ -9,7 +9,7 @@ import { Panel, renderLabel } from '../components/Panel';
 import { shiftPeriod, Toolbar } from '../components/Toolbar';
 import { Link } from '../components/ui';
 import { VisitorModal } from '../components/VisitorModal';
-import { qs, type Overview, type Site } from '../lib/api';
+import { qs, SITE_LIST, type Overview, type Site } from '../lib/api';
 import { DashContext, type Dash } from '../lib/context';
 import { FILTERS } from '../lib/dims';
 import { dayInTz, fmtMoney, fmtNumber } from '../lib/format';
@@ -32,9 +32,10 @@ export function Dashboard({ siteId }: { siteId: string }) {
   const [reloadKey, setReloadKey] = useState(0);
   const [visitor, setVisitor] = useState<string | null>(null);
   const [dialog, setDialog] = useState<'filter' | 'live' | 'shortcuts' | null>(null);
-  const { data: sites, error: sitesError } = useApi<Site[]>('/api/sites');
+  const { data: sites, error: sitesError } = useApi<Site[]>(SITE_LIST, 0, { persist: true });
   const site = sites?.find((s) => s.id === siteId);
-  const { data: overview, loading } = useApi<Overview>(site ? `/api/sites/${siteId}/overview?${qs(q)}` : null, reloadKey);
+  // Doesn't wait for the site list: both load at once.
+  const { data: overview, loading } = useApi<Overview>(`/api/sites/${siteId}/overview?${qs(q)}`, reloadKey);
   useDocumentTitle(site?.name);
 
   const refresh = useCallback(() => setReloadKey((k) => k + 1), []);
