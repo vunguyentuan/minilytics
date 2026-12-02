@@ -27,9 +27,20 @@ interface PaymentInput {
 }
 
 /**
+ * Sources that are a step inside your own product rather than a way people found you, e.g. the
+ * "Upgrade" link in a desktop app (`?ref=app`). They only get the credit when nothing else did.
+ */
+export const INTERNAL_SOURCES = ['app'];
+
+/** SQL ordering for the visit that gets a sale's credit (see attribute()). */
+export const CREDIT_ORDER = `(channel != 'Direct' AND source NOT IN (${INTERNAL_SOURCES.map((s) => `'${s}'`).join(', ')})) DESC,
+         (channel != 'Direct') DESC, started_at DESC`;
+
+/**
  * Work out which visitor paid and which visit gets the credit.
  * Credit goes to the visitor's last visit that came from somewhere (last non-direct touch),
  * so "saw a tweet, came back directly 17 days later and paid" is credited to the tweet.
+ * In-product sources (INTERNAL_SOURCES) rank below real ones.
  */
 async function attribute(db: D1Database, site: Site, p: PaymentInput) {
   let visitorId = p.visitorId ?? null;
@@ -63,7 +74,7 @@ async function attribute(db: D1Database, site: Site, p: PaymentInput) {
     const s = await db
       .prepare(
         `SELECT id FROM sessions WHERE site_id = ? AND visitor_id = ? AND started_at <= ?
-         ORDER BY (channel != 'Direct') DESC, started_at DESC LIMIT 1`,
+         ORDER BY ${CREDIT_ORDER} LIMIT 1`,
       )
       .bind(site.id, visitorId, p.ts + 60_000)
       .first<{ id: string }>();
@@ -135,16 +146,21 @@ function creemTime(v: unknown): number | null {
   return null;
 }
 
-/** What a sale was worth after discounts and before tax, in minor units. */
-function netAmount(o: Obj | null): number | null {
+/**
+ * What a sale was worth after discounts and before tax, in minor units.
+ * `sub_total` is the price *before* the discount, so a half-price deal would
+ * count double; what was actually paid, less tax, comes first.
+ */
+export function netAmount(o: Obj | null): number | null {
   if (!o) return null;
+  const tax = Math.max(0, Number(o.tax_amount) || 0);
+  const paid = Number(o.amount_paid);
+  if (o.amount_paid != null && Number.isFinite(paid)) return Math.max(0, paid - tax);
   const sub = Number(o.sub_total);
-  if (sub > 0) return sub;
-  let amount = Number(o.amount_paid) || Number(o.amount);
+  if (sub > 0) return Math.max(0, sub - (Number(o.discount_amount) || 0));
+  const amount = Number(o.amount);
   if (!Number.isFinite(amount) || !amount) return null;
-  const tax = Number(o.tax_amount);
-  if (tax > 0 && tax < amount) amount -= tax;
-  return amount;
+  return tax > 0 && tax < amount ? amount - tax : amount;
 }
 
 export type CreemEvent =

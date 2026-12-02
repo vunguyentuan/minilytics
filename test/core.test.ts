@@ -142,6 +142,13 @@ describe('Creem events', () => {
     expect(e).toMatchObject({ kind: 'payment', id: 'tran_1', amount: 500 });
   });
 
+  it('counts what was paid after a discount, not the list price', () => {
+    const order = { id: 'ord_3', transaction: 'tran_3', amount: 14900, sub_total: 14900, discount_amount: 7450, amount_paid: 7450, tax_amount: 0, currency: 'USD' };
+    expect(parseCreemEvent({ eventType: 'checkout.completed', object: { order } })).toMatchObject({ amount: 7450 });
+    const taxed = { ...order, discount_amount: 0, amount_paid: 15831, tax_amount: 931 };
+    expect(parseCreemEvent({ eventType: 'checkout.completed', object: { order: taxed } })).toMatchObject({ amount: 14900 });
+  });
+
   it("understands Glance's glance_vid metadata", () => {
     const e = parseCreemEvent({ eventType: 'checkout.completed', object: { order: { id: 'ord_2', amount: 500 }, metadata: { glance_vid: 'abcdef0123456789' } } });
     expect(e).toMatchObject({ visitorId: 'abcdef0123456789' });
