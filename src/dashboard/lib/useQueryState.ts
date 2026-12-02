@@ -9,7 +9,7 @@ function read(): Query {
     filters = JSON.parse(p.get('filters') || '{}');
   } catch {}
   return {
-    period: p.get('period') || '30d',
+    period: p.get('period') || 'today',
     from: p.get('from') || undefined,
     to: p.get('to') || undefined,
     granularity: p.get('granularity') || undefined,
