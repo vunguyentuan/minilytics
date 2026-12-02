@@ -39,7 +39,9 @@ export function useQueryState() {
       if (next.to) p.set('to', next.to);
       if (next.granularity) p.set('granularity', next.granularity);
       if (Object.keys(next.filters).length) p.set('filters', JSON.stringify(next.filters));
-      window.history.replaceState(null, '', `${window.location.pathname}?${p}`);
+      // Pushed, so the back button undoes a zoom, a filter or a date change.
+      const url = `${window.location.pathname}?${p}`;
+      if (url !== window.location.pathname + window.location.search) window.history.pushState(null, '', url);
       return next;
     });
   }, []);

@@ -7,6 +7,8 @@ import { verifyCreemSignature } from '../src/worker/lib/crypto';
 import { parseCreemEvent } from '../src/worker/payments';
 import { bucketLabels, resolveRange, startOfDay, tzOffset } from '../src/worker/lib/time';
 import { isBot, parseUA } from '../src/worker/lib/ua';
+import { cleanFunnel } from '../src/worker/stats';
+import { buildTimeline, type TimelineItem } from '../src/dashboard/lib/timeline';
 
 describe('classify', () => {
   it('maps t.co to X / social', () => {
@@ -200,5 +202,59 @@ describe('Glance snippet compatibility', () => {
     expect(glanceType('Outbound link')).toBe('outbound');
     expect(glanceType('signup')).toBe('goal');
     expect(glanceType('$reserved')).toBeNull();
+  });
+});
+
+describe('visitor timeline', () => {
+  const sessions = [
+    { id: 's2', started_at: 2_000, last_seen_at: 2_500 },
+    { id: 's1', started_at: 1_000, last_seen_at: 1_500 },
+  ];
+  // As the API sends them: newest first.
+  const events = [
+    { id: 5, session_id: 's2', ts: 2_100, type: 'goal', name: 'checkout', path: '/pricing' },
+    { id: 4, session_id: 's2', ts: 2_100, type: 'pageview', name: null, path: '/pricing' },
+    { id: 3, session_id: 's2', ts: 2_000, type: 'pageview', name: null, path: '/' },
+    { id: 2, session_id: 's1', ts: 1_200, type: 'pageview', name: null, path: '/blog' },
+    { id: 1, session_id: 's1', ts: 1_000, type: 'pageview', name: null, path: '/' },
+  ];
+  const label = (i: TimelineItem) => (i.kind === 'payment' ? `pay:${i.payment.id}` : `${i.event.type}:${i.event.name ?? i.event.path}`);
+
+  it('reads oldest visit first, with steps in the order they happened', () => {
+    const t = buildTimeline(sessions, events, []);
+    expect(t.map((v) => v.session?.id)).toEqual(['s1', 's2']);
+    expect(t[1].items.map(label)).toEqual(['pageview:/', 'pageview:/pricing', 'goal:checkout']);
+  });
+
+  it('places a payment at its time, inside one visit only', () => {
+    // Paid at 2,050: between the first and second pageview of visit 2, and no session id on the payment.
+    const t = buildTimeline(sessions, events, [{ id: 'p1', ts: 2_050, amount: 900, kind: 'payment' }]);
+    expect(t[0].items.map(label)).not.toContain('pay:p1');
+    expect(t[1].items.map(label)).toEqual(['pageview:/', 'pay:p1', 'pageview:/pricing', 'goal:checkout']);
+  });
+
+  it('trusts the session a payment names, and keeps payments made later in that visit', () => {
+    const t = buildTimeline(sessions, events, [{ id: 'p2', ts: 9_000, amount: 900, kind: 'payment', session_id: 's1' }]);
+    expect(t[0].items.map(label).at(-1)).toBe('pay:p2');
+  });
+
+  it('keeps payments from before any visit, and can flip to newest first', () => {
+    const t = buildTimeline(sessions, events, [{ id: 'p0', ts: 10, amount: 1, kind: 'payment' }], 'desc');
+    expect(t.map((v) => v.session?.id ?? null)).toEqual(['s2', 's1', null]);
+    expect(t[0].items.map(label)).toEqual(['goal:checkout', 'pageview:/pricing', 'pageview:/']);
+  });
+});
+
+describe('funnels', () => {
+  it('needs a name and two valid steps', () => {
+    expect(cleanFunnel({ name: 'x', steps: [{ type: 'page', value: '/' }] })).toBeNull();
+    expect(cleanFunnel({ name: ' ', steps: [{ type: 'page', value: '/' }, { type: 'goal', value: 'buy' }] })).toBeNull();
+    expect(cleanFunnel({ name: 'Signup', steps: [{ type: 'page', value: ' / ' }, { type: 'bogus', value: 'x' }, { type: 'goal', value: 'buy' }] })).toEqual({
+      name: 'Signup',
+      steps: [
+        { type: 'page', value: '/' },
+        { type: 'goal', value: 'buy' },
+      ],
+    });
   });
 });

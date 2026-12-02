@@ -155,7 +155,13 @@ export async function overview(ctx: Ctx) {
   const pb = bucketSql('p.ts', range.granularity, ctx.offset);
   const now = Date.now();
 
-  const [k1, k0, r1, r0, online, ts, tr] = await db.batch([
+  // The previous period, bucketed the same way, drawn as a dashed comparison line.
+  const prevRange: Range = { from: prevFrom, to: range.from, granularity: range.granularity };
+  const prevOffset = tzOffset(site.timezone, range.from);
+  const psb = bucketSql('s.started_at', range.granularity, prevOffset);
+  const ppb = bucketSql('p.ts', range.granularity, prevOffset);
+
+  const [k1, k0, r1, r0, online, ts, tr, pts, ptr] = await db.batch([
     db.prepare(KPI_SQL(cur.sql)).bind(...cur.params),
     db.prepare(KPI_SQL(prev.sql)).bind(...prev.params),
     db.prepare(REVENUE_SQL(curPay.sql)).bind(...curPay.params),
@@ -175,18 +181,33 @@ export async function overview(ctx: Ctx) {
          FROM ${curPay.sql} GROUP BY b`,
       )
       .bind(...curPay.params),
+    db
+      .prepare(`SELECT ${psb} AS b, COUNT(DISTINCT s.visitor_id) AS visitors FROM sessions s WHERE ${prev.sql} GROUP BY b`)
+      .bind(...prev.params),
+    db.prepare(`SELECT ${ppb} AS b, SUM(p.amount) AS revenue FROM ${prevPay.sql} GROUP BY b`).bind(...prevPay.params),
   ]);
 
   const visitorsBy = new Map((ts.results as any[]).map((r) => [r.b, r]));
   const revenueBy = new Map((tr.results as any[]).map((r) => [r.b, r]));
+  const prevVisitorsBy = new Map((pts.results as any[]).map((r) => [r.b, r.visitors as number]));
+  const prevRevenueBy = new Map((ptr.results as any[]).map((r) => [r.b, r.revenue as number]));
   const labels = bucketLabels(range, ctx.offset);
-  const series = labels.map((b) => ({
-    bucket: b,
-    visitors: visitorsBy.get(b)?.visitors ?? 0,
-    pageviews: visitorsBy.get(b)?.pageviews ?? 0,
-    revenue: revenueBy.get(b)?.revenue ?? 0,
-    payments: revenueBy.get(b)?.payments ?? 0,
-  }));
+  // Matched by position: bucket i of this period against bucket i of the one before.
+  const prevLabels = bucketLabels(prevRange, prevOffset).slice(-labels.length);
+  const pad = labels.length - prevLabels.length;
+  const series = labels.map((b, i) => {
+    const pb = i >= pad ? prevLabels[i - pad] : null;
+    return {
+      bucket: b,
+      visitors: visitorsBy.get(b)?.visitors ?? 0,
+      pageviews: visitorsBy.get(b)?.pageviews ?? 0,
+      revenue: revenueBy.get(b)?.revenue ?? 0,
+      payments: revenueBy.get(b)?.payments ?? 0,
+      prevBucket: pb,
+      prevVisitors: pb ? (prevVisitorsBy.get(pb) ?? 0) : null,
+      prevRevenue: pb ? (prevRevenueBy.get(pb) ?? 0) : null,
+    };
+  });
 
   return {
     range,
@@ -382,7 +403,8 @@ export async function visitorProfile(db: D1Database, site: Site, vid: string) {
     db.prepare('SELECT * FROM visitors WHERE site_id = ? AND id = ?').bind(site.id, vid),
     db.prepare('SELECT * FROM sessions WHERE site_id = ? AND visitor_id = ? ORDER BY started_at DESC LIMIT 100').bind(site.id, vid),
     db
-      .prepare('SELECT session_id, ts, type, name, path, props FROM events WHERE site_id = ? AND visitor_id = ? ORDER BY ts DESC LIMIT 1000')
+      // id breaks ties between events in the same millisecond (a click and the pageview it caused).
+      .prepare('SELECT id, session_id, ts, type, name, path, props FROM events WHERE site_id = ? AND visitor_id = ? ORDER BY ts DESC, id DESC LIMIT 1000')
       .bind(site.id, vid),
     db.prepare('SELECT * FROM payments WHERE site_id = ? AND visitor_id = ? ORDER BY ts DESC').bind(site.id, vid),
   ]);
@@ -394,6 +416,50 @@ export async function visitorProfile(db: D1Database, site: Site, vid: string) {
     currency: site.currency,
     decimals: currencyDecimals(site.currency),
   };
+}
+
+/** Visitors active in the last 5 minutes, with the page each one is on. */
+export async function live(db: D1Database, site: Site, now = Date.now()) {
+  const res = await db
+    .prepare(
+      `SELECT s.visitor_id, s.id AS session_id, s.started_at, s.last_seen_at, s.pageviews, s.source, s.referrer_domain, s.channel,
+              s.country, s.city, s.device, s.os, s.browser, v.name, v.email,
+              (SELECT e.path FROM events e WHERE e.site_id = s.site_id AND e.session_id = s.id AND e.type = 'pageview'
+               ORDER BY e.ts DESC LIMIT 1) AS page
+       FROM sessions s LEFT JOIN visitors v ON v.site_id = s.site_id AND v.id = s.visitor_id
+       WHERE s.site_id = ? AND s.started_at > ? AND s.last_seen_at > ?
+       ORDER BY s.last_seen_at DESC LIMIT 100`,
+    )
+    .bind(site.id, now - 6 * 3_600_000, now - 5 * 60_000)
+    .all();
+  // One row per visitor (their latest visit).
+  const seen = new Set<string>();
+  return res.results.filter((r: any) => !seen.has(r.visitor_id) && seen.add(r.visitor_id));
+}
+
+/** Whether the script and the payment webhook have reported in, for the setup checklist. */
+export async function installStatus(db: D1Database, site: Site, now = Date.now()) {
+  const [e, p, d] = await db.batch([
+    db.prepare('SELECT MAX(ts) AS t FROM events WHERE site_id = ?').bind(site.id),
+    db.prepare('SELECT MAX(ts) AS t FROM payments WHERE site_id = ?').bind(site.id),
+    db.prepare(`SELECT COUNT(*) AS n FROM events WHERE site_id = ? AND ts > ? AND type = 'goal'`).bind(site.id, now - 30 * 86_400_000),
+  ]);
+  return {
+    lastEventAt: (e.results[0] as { t: number | null }).t,
+    lastPaymentAt: (p.results[0] as { t: number | null }).t,
+    goals30d: (d.results[0] as { n: number }).n,
+    webhookConfigured: !!site.creem_webhook_secret,
+  };
+}
+
+/** Validates a funnel from the dashboard: a name and 2–10 page or goal steps. */
+export function cleanFunnel(b: { name?: unknown; steps?: unknown }): { name: string; steps: FunnelStep[] } | null {
+  const name = typeof b.name === 'string' ? b.name.trim().slice(0, 100) : '';
+  const steps = (Array.isArray(b.steps) ? b.steps : [])
+    .filter((s: any) => s && (s.type === 'page' || s.type === 'goal') && typeof s.value === 'string' && s.value.trim())
+    .slice(0, 10)
+    .map((s: any) => ({ type: s.type as FunnelStep['type'], value: s.value.trim().slice(0, 200) }));
+  return name && steps.length >= 2 ? { name, steps } : null;
 }
 
 export interface FunnelStep {

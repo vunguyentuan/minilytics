@@ -5,8 +5,8 @@ import { handleEvent } from './collect';
 import { forgetSite, type AppEnv, type Site } from './env';
 import { passwordsMatch, randomId, signToken, verifyToken } from './lib/crypto';
 import { handleGlanceCollect } from './glance';
-import { handleCreemWebhook, handleGoalApi, handlePaymentApi } from './payments';
-import { breakdown, customers, funnel, makeCtx, overview, visitorProfile, visitors, type FunnelStep } from './stats';
+import { currencyDecimals, handleCreemWebhook, handleGoalApi, handlePaymentApi } from './payments';
+import { breakdown, cleanFunnel, customers, funnel, installStatus, live, makeCtx, overview, visitorProfile, visitors } from './stats';
 
 const app = new Hono<AppEnv>();
 const AUTH_COOKIE = 'ml_auth';
@@ -133,20 +133,37 @@ const publicSite = (s: Site) => ({ ...s, creem_webhook_secret: s.creem_webhook_s
 
 app.get('/api/sites', async (c) => {
   const now = Date.now();
-  const [sites, stats] = await c.env.DB.batch([
+  const DAY = 86_400_000;
+  const [sites, stats, days, revenue] = await c.env.DB.batch([
     c.env.DB.prepare('SELECT * FROM sites ORDER BY created_at'),
     c.env.DB.prepare(
       `SELECT site_id, COUNT(DISTINCT visitor_id) AS visitors,
               COUNT(DISTINCT CASE WHEN last_seen_at > ? THEN visitor_id END) AS online
        FROM sessions WHERE started_at > ? GROUP BY site_id`,
-    ).bind(now - 5 * 60_000, now - 86_400_000),
+    ).bind(now - 5 * 60_000, now - DAY),
+    // Visitors per rolling 24h over the last 14 days, for the sparkline on each site card.
+    c.env.DB.prepare(
+      `SELECT site_id, CAST((? - started_at) / ${DAY} AS INTEGER) AS d, COUNT(DISTINCT visitor_id) AS visitors
+       FROM sessions WHERE started_at > ? GROUP BY site_id, d`,
+    ).bind(now, now - 14 * DAY),
+    c.env.DB.prepare('SELECT site_id, COALESCE(SUM(amount), 0) AS revenue FROM payments WHERE ts > ? GROUP BY site_id').bind(now - 30 * DAY),
   ]);
   const by = new Map((stats.results as any[]).map((r) => [r.site_id, r]));
+  const rev = new Map((revenue.results as any[]).map((r) => [r.site_id, r.revenue as number]));
+  const spark = new Map<string, number[]>();
+  for (const r of days.results as any[]) {
+    if (r.d < 0 || r.d > 13) continue;
+    if (!spark.has(r.site_id)) spark.set(r.site_id, Array(14).fill(0));
+    spark.get(r.site_id)![13 - r.d] = r.visitors;
+  }
   return c.json(
     (sites.results as unknown as Site[]).map((s) => ({
       ...publicSite(s),
       visitors24h: by.get(s.id)?.visitors ?? 0,
       online: by.get(s.id)?.online ?? 0,
+      revenue30d: rev.get(s.id) ?? 0,
+      decimals: currencyDecimals(s.currency),
+      spark: spark.get(s.id) ?? Array(14).fill(0),
     })),
   );
 });
@@ -230,6 +247,8 @@ app.get('/api/sites/:id/breakdown', async (c) => {
   }
 });
 
+app.get('/api/sites/:id/live', async (c) => c.json(await live(c.env.DB, c.get('site'))));
+app.get('/api/sites/:id/status', async (c) => c.json(await installStatus(c.env.DB, c.get('site'))));
 app.get('/api/sites/:id/customers', async (c) => c.json(await customers(makeCtx(c))));
 app.get('/api/sites/:id/visitors', async (c) => c.json(await visitors(makeCtx(c))));
 app.get('/api/sites/:id/visitors/:vid', async (c) =>
@@ -241,18 +260,26 @@ app.get('/api/sites/:id/funnels', async (c) => {
   return c.json(res.results.map((f: any) => ({ ...f, steps: JSON.parse(f.steps) })));
 });
 
+const FUNNEL_ERROR = 'A funnel needs a name and at least 2 steps';
+
 app.post('/api/sites/:id/funnels', async (c) => {
-  const b = await c.req.json<{ name?: string; steps?: FunnelStep[] }>().catch(() => ({}) as { name?: string; steps?: FunnelStep[] });
-  const steps = (b.steps ?? [])
-    .filter((s) => (s.type === 'page' || s.type === 'goal') && typeof s.value === 'string' && s.value.trim())
-    .slice(0, 10)
-    .map((s) => ({ type: s.type, value: s.value.trim().slice(0, 200) }));
-  if (!b.name?.trim() || steps.length < 2) return c.json({ error: 'A funnel needs a name and at least 2 steps' }, 400);
+  const f = cleanFunnel(await c.req.json().catch(() => ({})));
+  if (!f) return c.json({ error: FUNNEL_ERROR }, 400);
   const id = randomId(8);
   await c.env.DB.prepare('INSERT INTO funnels (id, site_id, name, steps, created_at) VALUES (?, ?, ?, ?, ?)')
-    .bind(id, c.get('site').id, b.name.trim().slice(0, 100), JSON.stringify(steps), Date.now())
+    .bind(id, c.get('site').id, f.name, JSON.stringify(f.steps), Date.now())
     .run();
-  return c.json({ id, name: b.name.trim(), steps });
+  return c.json({ id, ...f });
+});
+
+app.put('/api/sites/:id/funnels/:fid', async (c) => {
+  const f = cleanFunnel(await c.req.json().catch(() => ({})));
+  if (!f) return c.json({ error: FUNNEL_ERROR }, 400);
+  const res = await c.env.DB.prepare('UPDATE funnels SET name = ?, steps = ? WHERE id = ? AND site_id = ?')
+    .bind(f.name, JSON.stringify(f.steps), c.req.param('fid'), c.get('site').id)
+    .run();
+  if (!res.meta.changes) return c.json({ error: 'funnel not found' }, 404);
+  return c.json({ id: c.req.param('fid'), ...f });
 });
 
 app.delete('/api/sites/:id/funnels/:fid', async (c) => {

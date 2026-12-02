@@ -8,15 +8,32 @@ Cloudflare's free plan.
 
 ## What it tracks
 
-- **Visitors, revenue, conversion rate, revenue per visitor, bounce rate, session time, online now**, each with a % change against the previous period
-- A chart of visitors (line) and revenue (bars), hourly, daily, weekly or monthly
+- **Visitors, revenue, conversion rate, revenue per visitor, bounce rate, session time**, each with a % change against the previous period
+- A chart of visitors (line) and revenue (bars), hourly, daily, weekly or monthly, with the previous period as a dashed line. Click a day, week or month to zoom in
 - Date ranges: today, yesterday, last 24h, last 2 days, 7/30/90 days, 12 months, all time and custom, with ‹ › to step back and forward
-- **Where visitors come from**: channel, referrer (X, Google, ChatGPT, Reddit…), campaign (`utm_campaign`), keyword (`utm_term`), `?ref=` tags
+- **Where visitors come from**: channel, referrer (X, Google, ChatGPT, Reddit…), campaign (`utm_campaign`), keyword (`utm_term`), `?ref=` tags, UTM source, medium and content
 - **Where they are and what they use**: country, region, city, browser, OS, device
-- **What they did**: pages, entry pages, exit links (outbound clicks), button clicks and custom goals, funnels
-- **Who paid**: a Journey list of every customer with their source, amount, time to convert, and a full visitor timeline (visit → pages → clicks → payment)
-- Click any row to filter the whole dashboard (for example "only visitors from the launch tweet")
-- Multiple websites, one login
+- **What they did**: pages, entry and exit pages, exit links (outbound clicks), button clicks and custom goals, funnels (create, edit, delete)
+- **Who paid**: every customer with their source, amount and time to convert, and a full visitor journey in order (visit → pages → clicks → payment)
+- **Who is online now**, with the page each visitor is on, updating every 15 seconds
+- Click any row, or use **Filter**, to filter the whole dashboard (for example "only visitors from the launch tweet"). The back button undoes a filter or zoom
+- Export any breakdown, the customer list or the visitor list as CSV
+- Multiple websites, one login, each with a 14-day sparkline on the websites page
+
+## Using the dashboard
+
+- Works on phones: menus and dialogs open as bottom sheets, and you can add it to your home screen as an app
+- Light, dark or automatic theme (menu at the top right)
+- Updates itself every minute while you look at a period that includes today
+- Settings shows a setup checklist that notices the first visit, goals and Creem payments as they arrive
+- Keyboard shortcuts (press <kbd>?</kbd>): <kbd>T</kbd> today, <kbd>Y</kbd> yesterday, <kbd>W</kbd> 7 days, <kbd>M</kbd> 30 days,
+  <kbd>←</kbd> <kbd>→</kbd> previous / next period, <kbd>F</kbd> filter, <kbd>X</kbd> clear filters, <kbd>O</kbd> who is online,
+  <kbd>R</kbd> refresh, <kbd>S</kbd> settings
+
+<p>
+  <img src="docs/visitor.png" alt="A visitor's journey, from the tweet to the payment" width="68%" />
+  <img src="docs/mobile.png" alt="The dashboard on a phone" width="28%" />
+</p>
 
 ## Deploy for free (about 10 minutes)
 
@@ -183,6 +200,7 @@ cp .dev.vars.example .dev.vars        # password: change-me
 npm run db:migrate:local
 npm run build && npm run dev:api      # http://localhost:8787
 npm run dev:web                       # optional: hot-reloading dashboard on http://localhost:5173
+                                      # (or `npm run dev` for both at once)
 
 npm run seed                          # optional: 30 days of demo data ("ShipKit" site)
 npm test                              # unit tests

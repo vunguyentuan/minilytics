@@ -120,6 +120,20 @@ assert(prof.visitor.email === 'jane@acme.com' && prof.events.length === 4 && pro
 const f = (await call(`/api/sites/${site.id}/funnels`, { method: 'POST', body: JSON.stringify({ name: 'Buy', steps: [{ type: 'page', value: '/' }, { type: 'page', value: '/pric*' }, { type: 'goal', value: 'checkout_click' }] }) })).body;
 const fs = (await call(`/api/sites/${site.id}/funnels/${f.id}/stats?period=today`)).body;
 assert(fs.map((s) => s.visitors).join(',') === '1,1,1', `funnel 1,1,1 (got ${fs.map((s) => s.visitors)})`);
+const fe = await call(`/api/sites/${site.id}/funnels/${f.id}`, { method: 'PUT', body: JSON.stringify({ name: 'Buy (edited)', steps: [{ type: 'page', value: '/' }, { type: 'goal', value: 'checkout_click' }] }) });
+assert(fe.status === 200 && fe.body.steps.length === 2, 'funnel edited');
+assert((await call(`/api/sites/${site.id}/funnels/nope`, { method: 'PUT', body: JSON.stringify({ name: 'x', steps: fe.body.steps }) })).status === 404, 'editing a missing funnel is a 404');
+assert((await call(`/api/sites/${site.id}/funnels/${f.id}`, { method: 'PUT', body: JSON.stringify({ name: 'x', steps: [] }) })).status === 400, 'funnel edit validated');
+
+const liveNow = (await call(`/api/sites/${site.id}/live`)).body;
+assert(liveNow.length >= 1 && liveNow.every((v) => v.visitor_id), `live visitors listed (got ${liveNow.length})`);
+const st = (await call(`/api/sites/${site.id}/status`)).body;
+assert(st.lastEventAt > 0 && st.goals30d >= 1, 'install status sees events and goals');
+const cmp = (await call(`/api/sites/${site.id}/overview?period=7d`)).body;
+assert(cmp.series.every((b) => 'prevVisitors' in b && 'prevBucket' in b), 'overview carries the previous period for comparison');
+const list = (await call('/api/sites')).body;
+const mine = list.find((x) => x.id === site.id);
+assert(mine.spark.length === 14 && mine.spark[13] >= 1 && typeof mine.revenue30d === 'number', 'site list has a sparkline and revenue');
 
 const apiPay = await fetch(BASE + '/api/v1/payments', { method: 'POST', headers: { authorization: `Bearer ${site.api_key}`, 'content-type': 'application/json' }, body: JSON.stringify({ transaction_id: 't1', amount: 10.5, visitor_id: vid }) });
 assert((await apiPay.json()).attributed === true, 'generic payments API attributes');
